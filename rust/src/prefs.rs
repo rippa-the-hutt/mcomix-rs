@@ -99,6 +99,9 @@ pub struct Prefs {
     pub invert_smart_scroll: bool,
     pub smart_scroll_percentage: f64,
     pub number_of_key_presses_before_page_turn: u32,
+    /// Whether smart scrolling (space / Shift+Space by default) may turn
+    /// pages once it reaches the edge of the current page.
+    pub spacebar_flips_pages: bool,
     pub flip_with_wheel: bool,
     pub wrap_mouse_scroll: bool,
     pub escape_quits: bool,
@@ -185,6 +188,7 @@ impl Default for Prefs {
             invert_smart_scroll: false,
             smart_scroll_percentage: 0.5,
             number_of_key_presses_before_page_turn: 3,
+            spacebar_flips_pages: true,
             flip_with_wheel: true,
             wrap_mouse_scroll: false,
             escape_quits: false,
@@ -287,6 +291,7 @@ impl Prefs {
         ov!(smart_scroll);
         ov!(invert_smart_scroll);
         ov!(smart_scroll_percentage);
+        ov!(spacebar_flips_pages);
         ov!(flip_with_wheel);
         ov!(wrap_mouse_scroll);
         ov!(escape_quits);
@@ -369,11 +374,13 @@ mod tests {
         ov!(show_osd);
         ov!(lens_size);
         ov!(brightness);
+        ov!(spacebar_flips_pages);
         assert_eq!(p.zoom_mode, 4);
         assert_eq!(p.window_width, 800);
         assert!(p.ask_resume_from_last_page, "missing bool keeps default true");
         assert!(p.show_osd, "missing bool keeps default true");
         assert_eq!(p.lens_size, 200);
         assert!((p.brightness - 1.0).abs() < 1e-9);
+        assert!(p.spacebar_flips_pages, "missing bool keeps default true");
     }
 }

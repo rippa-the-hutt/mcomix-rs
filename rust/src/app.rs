@@ -151,6 +151,10 @@ pub struct AppState {
     pub page_loading: bool,
     /// Coalesced newest request while a decode is still running.
     pub page_pending: Option<Vec<usize>>,
+    /// Explicit navigation to perform as soon as the current page decode
+    /// finishes (used by the resume prompt if the user answers while page 1
+    /// is still loading).
+    pending_goto: Option<(usize, ScrollDest)>,
     /// Scroll destination to apply when the pending page actually displays.
     pub page_dest: Option<ScrollDest>,
     /// Last time the last-read position was persisted (throttled).
@@ -227,6 +231,7 @@ impl Default for AppState {
             page_gen: 0,
             page_loading: false,
             page_pending: None,
+            pending_goto: None,
             page_dest: None,
             last_save: None,
             scroll_edge_presses: 0,
@@ -1470,6 +1475,7 @@ impl Ui {
 
         let yes = gtk::Button::with_label(&crate::i18n::tr("Yes"));
         yes.add_css_class("suggested-action");
+        yes.set_receives_default(true);
         let no = gtk::Button::with_label(&crate::i18n::tr("No"));
 
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -1485,6 +1491,7 @@ impl Ui {
         h.append(&yes);
         vbox.append(&h);
         dlg.set_child(Some(&vbox));
+        dlg.set_default_widget(Some(&yes));
 
         let rc2 = rc.clone();
         let dlg2 = dlg.clone();
@@ -1492,7 +1499,10 @@ impl Ui {
             {
                 let mut ui = rc2.borrow_mut();
                 ui.state.suppress_position = false;
-                ui.goto_index(saved.saturating_sub(1) as usize, ScrollDest::Start);
+                ui.goto_index_after_load(
+                    saved.saturating_sub(1) as usize,
+                    ScrollDest::Start,
+                );
             }
             // Close after releasing the borrow: close_request re-borrows.
             dlg2.close();
@@ -1521,16 +1531,20 @@ impl Ui {
         // Defer until the main loop runs and the window is presented, so the
         // dialog reliably shows even when this is triggered during startup.
         let dlg4 = dlg.clone();
+        let yes4 = yes.clone();
         let win4 = self.window.clone();
         glib::idle_add_local_once(move || {
             log::info!("Resume prompt: continue from page {saved}?");
             win4.present();
             dlg4.present();
+            yes4.grab_focus();
             // Re-raise shortly after so the dialog ends up above the main
             // window even if the parent finished mapping after the idle.
             let dlg5 = dlg4.clone();
+            let yes5 = yes4.clone();
             glib::timeout_add_local_once(Duration::from_millis(400), move || {
                 dlg5.present();
+                yes5.grab_focus();
             });
         });
         let _ = path;
@@ -1571,6 +1585,7 @@ impl Ui {
         }
         self.state.pages.clear();
         self.state.page = 0;
+        self.state.pending_goto = None;
         self.state.textures = vec![None, None];
         self.state.sizes = vec![(0, 0), (0, 0)];
         self.state.thumb_gen += 1;
@@ -1810,6 +1825,10 @@ impl Ui {
         self.redraw_force();
         if let Some(dest) = self.state.page_dest.take() {
             self.scroll_to_destination(dest);
+        }
+        if let Some((idx, dest)) = self.state.pending_goto.take() {
+            self.state.page_pending = None;
+            self.goto_index(idx, dest);
         }
         self.record_position();
         if let Some(p) = self.state.page_pending.take() {
@@ -2275,6 +2294,17 @@ impl Ui {
         self.request_pages(dest);
     }
 
+    /// Resume navigation that may arrive while the initial page is still
+    /// decoding. Unlike normal repeated navigation, the resume choice must
+    /// not be dropped, so defer it until the in-flight decode completes.
+    fn goto_index_after_load(&mut self, idx: usize, dest: ScrollDest) {
+        if self.state.page_loading {
+            self.state.pending_goto = Some((idx, dest));
+        } else {
+            self.goto_index(idx, dest);
+        }
+    }
+
     /// Position the viewport: top for forward navigation, bottom for backward.
     fn scroll_to_destination(&mut self, dest: ScrollDest) {
         use crate::layout::{SCROLL_TO_END, SCROLL_TO_START};
@@ -2715,9 +2745,26 @@ impl Ui {
         a.upper() > a.page_size() + 1.0
     }
 
+    /// Move the vertical adjustment by `delta`, clamped to the real page
+    /// bounds. Returns whether the viewport actually moved.
+    fn scroll_vertical_by(&mut self, delta: f64) -> bool {
+        let adj = self.scrolled.vadjustment();
+        let maximum = (adj.upper() - adj.page_size()).max(0.0);
+        let current = adj.value();
+        let target = clamped_scroll_target(current, delta, maximum);
+        if (target - current).abs() <= f64::EPSILON {
+            return false;
+        }
+        adj.set_value(target);
+        true
+    }
+
     pub fn scroll_up(&mut self) {
         let adj = self.scrolled.vadjustment();
         let px = self.state.prefs.number_of_pixels_to_scroll_per_key_event as f64;
+        if px <= 0.0 {
+            return;
+        }
         let upper = adj.upper() - adj.page_size();
         if upper <= 0.0 {
             // Page fits the viewport: flip immediately (Python: not scrollable).
@@ -2726,30 +2773,21 @@ impl Ui {
             }
             return;
         }
-        if adj.value() - px <= 1.0 {
+        if self.scroll_vertical_by(-px) {
+            self.state.scroll_edge_presses = 0;
+        } else {
             // At the top edge of a zoomed-in page: flip after N edge presses
             // (mirrors Python's _previous_page_with_protection).
-            if !self.state.prefs.flip_with_wheel {
-                self.state.scroll_edge_presses = 0;
-                return;
-            }
-            let n = self.state.prefs.number_of_key_presses_before_page_turn.max(1) as i32;
-            if self.state.scroll_edge_presses <= -(n - 1) {
-                self.state.scroll_edge_presses = 0;
-                // Previous page is shown from the bottom (see ScrollDest::End).
-                self.next_page(-1);
-            } else {
-                self.state.scroll_edge_presses = (self.state.scroll_edge_presses - 1).min(-1);
-            }
-        } else {
-            adj.set_value(adj.value() - px);
-            self.state.scroll_edge_presses = 0;
+            self.flip_prev_protected();
         }
     }
 
     pub fn scroll_down(&mut self) {
         let adj = self.scrolled.vadjustment();
         let px = self.state.prefs.number_of_pixels_to_scroll_per_key_event as f64;
+        if px <= 0.0 {
+            return;
+        }
         let upper = adj.upper() - adj.page_size();
         if upper <= 0.0 {
             // Page fits the viewport: flip immediately (Python: not scrollable).
@@ -2758,23 +2796,12 @@ impl Ui {
             }
             return;
         }
-        if adj.value() + px >= upper - 1.0 {
+        if self.scroll_vertical_by(px) {
+            self.state.scroll_edge_presses = 0;
+        } else {
             // At the bottom edge of a zoomed-in page: flip after N edge presses
             // (mirrors Python's _next_page_with_protection).
-            if !self.state.prefs.flip_with_wheel {
-                self.state.scroll_edge_presses = 0;
-                return;
-            }
-            let n = self.state.prefs.number_of_key_presses_before_page_turn.max(1) as i32;
-            if self.state.scroll_edge_presses >= n - 1 {
-                self.state.scroll_edge_presses = 0;
-                self.next_page(1);
-            } else {
-                self.state.scroll_edge_presses = (self.state.scroll_edge_presses + 1).max(1);
-            }
-        } else {
-            adj.set_value(adj.value() + px);
-            self.state.scroll_edge_presses = 0;
+            self.flip_next_protected();
         }
     }
 
@@ -2807,11 +2834,12 @@ impl Ui {
             .layout
             .as_mut()
             .and_then(|l| l.scroll_smartly(step, false, axis_map))
-            .is_some();
+            .map(|pos| self.apply_viewport_target([pos[0] as f64, pos[1] as f64]))
+            .unwrap_or(false);
         if moved {
-            self.update_viewport_position();
+            self.state.scroll_edge_presses = 0;
         } else {
-            self.flip_next_protected();
+            self.smart_scroll_at_edge(false);
         }
     }
 
@@ -2832,11 +2860,49 @@ impl Ui {
             .layout
             .as_mut()
             .and_then(|l| l.scroll_smartly(step, true, axis_map))
-            .is_some();
+            .map(|pos| self.apply_viewport_target([pos[0] as f64, pos[1] as f64]))
+            .unwrap_or(false);
         if moved {
-            self.update_viewport_position();
+            self.state.scroll_edge_presses = 0;
         } else {
-            self.flip_prev_protected();
+            self.smart_scroll_at_edge(true);
+        }
+    }
+
+    /// Handle a smart-scroll attempt after the current page is exhausted.
+    /// The dedicated preference controls both directions together; unlike the
+    /// wheel/arrow setting, it is authoritative for the spacebar actions.
+    fn smart_scroll_at_edge(&mut self, backwards: bool) {
+        // Snap to the real scrollbar edge. The smart-scroll layout uses a
+        // slightly smaller viewport than GtkScrolledWindow, so otherwise the
+        // final step can stop short (or repeatedly target an unreachable
+        // position) instead of reaching the actual edge of the page.
+        let hadj = self.scrolled.hadjustment();
+        let vadj = self.scrolled.vadjustment();
+        let maximum = [
+            (hadj.upper() - hadj.page_size()).max(0.0),
+            (vadj.upper() - vadj.page_size()).max(0.0),
+        ];
+        let orientation = self
+            .state
+            .layout
+            .as_ref()
+            .map(|l| l.orientation)
+            .unwrap_or([1, 1]);
+        let target = reading_edge_position(maximum, orientation, backwards);
+        if self.apply_viewport_target(target) {
+            self.state.scroll_edge_presses = 0;
+            return;
+        }
+
+        if !self.state.prefs.spacebar_flips_pages {
+            self.state.scroll_edge_presses = 0;
+            return;
+        }
+        if backwards {
+            self.flip_prev_at_edge();
+        } else {
+            self.flip_next_at_edge();
         }
     }
 
@@ -2862,6 +2928,26 @@ impl Ui {
             self.scrolled.hadjustment().set_value(l.viewport_box.pos[0] as f64);
             self.scrolled.vadjustment().set_value(l.viewport_box.pos[1] as f64);
         }
+    }
+
+    /// Apply a layout target to the scrollbars and report whether the real
+    /// viewport moved. GTK clamps the adjustments to their own upper bounds;
+    /// syncing the layout back to that clamped position prevents repeatedly
+    /// requesting an unreachable pixel offset at the end of a page.
+    fn apply_viewport_target(&mut self, target: [f64; 2]) -> bool {
+        let hadj = self.scrolled.hadjustment();
+        let vadj = self.scrolled.vadjustment();
+        let before = [hadj.value(), vadj.value()];
+        hadj.set_value(target[0]);
+        vadj.set_value(target[1]);
+        let after = [hadj.value(), vadj.value()];
+        if let Some(l) = self.state.layout.as_mut() {
+            l.set_viewport_position([
+                after[0].round() as i64,
+                after[1].round() as i64,
+            ]);
+        }
+        before != after
     }
 
     /// Scroll to a predefined destination (start/end) via the layout engine.
@@ -2894,6 +2980,12 @@ impl Ui {
             self.state.scroll_edge_presses = 0;
             return;
         }
+        self.flip_next_at_edge();
+    }
+
+    /// Count an edge press and turn to the next page once protected input has
+    /// completed. Callers decide whether page turning is allowed.
+    fn flip_next_at_edge(&mut self) {
         let n = self.state.prefs.number_of_key_presses_before_page_turn.max(1) as i32;
         if self.state.scroll_edge_presses >= n - 1 {
             self.state.scroll_edge_presses = 0;
@@ -2909,6 +3001,12 @@ impl Ui {
             self.state.scroll_edge_presses = 0;
             return;
         }
+        self.flip_prev_at_edge();
+    }
+
+    /// Count an edge press and turn to the previous page once protected input
+    /// has completed. Callers decide whether page turning is allowed.
+    fn flip_prev_at_edge(&mut self) {
         let n = self.state.prefs.number_of_key_presses_before_page_turn.max(1) as i32;
         if self.state.scroll_edge_presses <= -(n - 1) {
             self.state.scroll_edge_presses = 0;
@@ -3990,6 +4088,43 @@ mod nav_tests {
         assert_eq!(first_or_last_matching(&root.join("CC"), true, 1), None);
         assert_eq!(first_or_last_matching(&root.join("CC"), false, 1), None);
         assert_eq!(first_or_last_matching(&root.join("Empty"), true, 1), None);
+    }
+}
+
+/// Clamp a vertical scroll target to the current adjustment range.
+fn clamped_scroll_target(current: f64, delta: f64, maximum: f64) -> f64 {
+    (current + delta).clamp(0.0, maximum.max(0.0))
+}
+
+/// Real scrollbar position at the start or end of the current reading order.
+fn reading_edge_position(maximum: [f64; 2], orientation: [i64; 2], backwards: bool) -> [f64; 2] {
+    let direction = if backwards { -1 } else { 1 };
+    [
+        if orientation[0] * direction > 0 { maximum[0] } else { 0.0 },
+        if orientation[1] * direction > 0 { maximum[1] } else { 0.0 },
+    ]
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn arrow_scroll_reaches_both_page_edges() {
+        assert_eq!(clamped_scroll_target(950.0, 50.0, 1000.0), 1000.0);
+        assert_eq!(clamped_scroll_target(25.0, -50.0, 1000.0), 0.0);
+        assert_eq!(clamped_scroll_target(40.0, 50.0, 40.0), 40.0);
+    }
+
+    #[test]
+    fn smart_scroll_edges_follow_reading_direction() {
+        let maximum = [1000.0, 800.0];
+        assert_eq!(reading_edge_position(maximum, [1, 1], false), maximum);
+        assert_eq!(reading_edge_position(maximum, [1, 1], true), [0.0, 0.0]);
+        // Manga mode reads right-to-left: forward ends left/bottom, backward
+        // ends right/top.
+        assert_eq!(reading_edge_position(maximum, [-1, 1], false), [0.0, 800.0]);
+        assert_eq!(reading_edge_position(maximum, [-1, 1], true), [1000.0, 0.0]);
     }
 }
 
