@@ -119,6 +119,9 @@ Windows notes:
 
 - Config: `~/.config/mcomix-rs/preferences.conf` (JSON — same key names as the
   Python `preferences.conf`, so settings can be copied over).
+- `spacebar_flips_pages` is a port-specific preference (default `true`) that
+  makes both Space and Shift+Space either turn pages at the page edge or only
+  scroll within the current page, consistently in both directions.
 - Data: `~/.local/share/mcomix-rs/lastreadpage.json` (the Python app used
   sqlite for this; JSON keeps the port dependency-free).
 - Windows: `%APPDATA%\mcomix-rs\` for both.
